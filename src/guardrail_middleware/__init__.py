@@ -16,7 +16,7 @@ Quick start::
         "parameters": {"amount": 42000},
         "agent_role": "support",
     })
-    print(decision.verdict)   # ESCALATE_TO_HUMAN
+    print(decision.verdict)   # BLOCK (support may not run payments)
 
 Extracted from the GuardRail project (Infosys Ignite EngNext 2026, special
 recognition) so any agent stack can use the same enforcement core.
@@ -24,10 +24,19 @@ recognition) so any agent stack can use the same enforcement core.
 
 from .audit import AuditLog
 from .engine import Guardrail
-from .models import ActionRequest, Decision, Finding, TriggeredBy, Verdict
+from .models import (
+    ActionRequest,
+    Condition,
+    Decision,
+    Finding,
+    Principal,
+    TriggeredBy,
+    Verdict,
+)
+from .plan import ExecutionPermit, Plan, PlanDecision, PlanExecutor
 from .policy import DEFAULT_POLICY, Policy
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "Guardrail",
@@ -39,5 +48,11 @@ __all__ = [
     "Finding",
     "Verdict",
     "TriggeredBy",
+    "Principal",
+    "Condition",
+    "Plan",
+    "PlanDecision",
+    "ExecutionPermit",
+    "PlanExecutor",
     "__version__",
 ]

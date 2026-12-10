@@ -108,7 +108,13 @@ def test_audit_chain_records_and_verifies(tmp_path):
                          "agent_role": "intern"})
     assert d1.audit_hash and d2.audit_hash and d1.audit_hash != d2.audit_hash
     result = log.verify()
-    assert result == {"ok": True, "entries": 2, "broken_at": None}
+    # v0.2: verify() also reports the chain head (for external anchoring)
+    # and a truncation flag.
+    assert result["ok"] is True
+    assert result["entries"] == 2
+    assert result["broken_at"] is None
+    assert result["head"] == d2.audit_hash
+    assert result["truncated"] is False
 
 
 def test_audit_chain_detects_tampering(tmp_path):

@@ -58,3 +58,14 @@ internal_hosts:
   - .local
   - .corp
   - .internal
+
+# --- v0.2 settings ---
+currency: INR
+unknown_operation_verdict: ESCALATE_TO_HUMAN   # or BLOCK
+audit_required: true
+require_backup_before_destructive: false
+plan_limits:
+  destructive_escalate_above_steps: 3
+  destructive_block_above_steps: 10
+plan_taint_verdict: ESCALATE_TO_HUMAN          # or BLOCK
+permit_ttl_seconds: 300

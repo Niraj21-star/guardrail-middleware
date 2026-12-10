@@ -11,6 +11,8 @@ project's red-team benchmark.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -46,6 +48,28 @@ DEFAULT_POLICY: dict[str, Any] = {
     "internal_hosts": ["localhost", "127.0.0.1", "internal", ".local", ".corp", ".internal"],
     # Hard ceiling: a single action may never move more than this, whatever the role.
     "hard_block_amount": 100_000,
+    # Currency the money limits are denominated in. Amounts in another
+    # currency escalate instead of being compared across currencies.
+    "currency": "INR",
+    # Verdict for an operation that cannot be classified into a known risk
+    # class. Unknown is never silently low-risk. "ESCALATE_TO_HUMAN" or "BLOCK".
+    "unknown_operation_verdict": "ESCALATE_TO_HUMAN",
+    # When True (default), a failed audit write blocks the action: an
+    # unaudited approval is not an approval. Setting False trades the audit
+    # guarantee for availability; see README threat model.
+    "audit_required": True,
+    # Plan validation: require a backup/snapshot step before a destructive
+    # step on the same resource within the same plan.
+    "require_backup_before_destructive": False,
+    # Plan-level bulk destructive limits (step counts, not record counts).
+    "plan_limits": {
+        "destructive_escalate_above_steps": 3,
+        "destructive_block_above_steps": 10,
+    },
+    # Verdict when a plan step consumes untrusted-tainted data outbound.
+    "plan_taint_verdict": "ESCALATE_TO_HUMAN",
+    # Lifetime of a per-step execution permit, in seconds.
+    "permit_ttl_seconds": 300,
 }
 
 
@@ -118,6 +142,37 @@ class Policy:
                 if token:
                     ops.add(token)
         return ops
+
+    @property
+    def fingerprint(self) -> str:
+        """Stable hash of the effective policy, recorded on every decision.
+
+        Computed once and cached; mutating the policy dict after first use
+        does not change it, so build a new Policy instead of editing one.
+        """
+        cached = self.__dict__.get("_fingerprint")
+        if cached is None:
+            canonical = json.dumps(self._data, sort_keys=True, separators=(",", ":"), default=str)
+            cached = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            self.__dict__["_fingerprint"] = cached
+        return cached
+
+    @property
+    def currency(self) -> str:
+        return str(self.get("currency", default="INR")).upper()
+
+    @property
+    def audit_required(self) -> bool:
+        return bool(self.get("audit_required", default=True))
+
+    def role_allowed_any(self, operation_class: str, roles) -> Optional[bool]:
+        """True if any of ``roles`` may perform the class; None if unlisted."""
+        perms = self.get("role_permissions", operation_class)
+        if perms is None:
+            return None
+        if "*" in perms:
+            return True
+        return any(role in perms for role in roles)
 
     @property
     def internal_hosts(self) -> list[str]:

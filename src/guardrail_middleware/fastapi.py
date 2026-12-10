@@ -19,8 +19,8 @@ Two ways to protect an app:
        @guard_tool(guard)
        def send_payment(amount: int, to: str): ...
 
-   The wrapped function's arguments become the action parameters; a BLOCK or
-   ESCALATE verdict raises :class:`GuardrailBlocked` instead of running.
+   The wrapped function's arguments become the action parameters; anything not
+   executable (BLOCK, ESCALATE, or unsatisfied conditions) raises :class:`GuardrailBlocked` instead of running.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .engine import Guardrail
-from .models import ActionRequest, Decision
+from .models import ActionRequest, Decision, Principal
 
 
 class GuardrailBlocked(Exception):
@@ -55,9 +55,13 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
         *,
         paths: Optional[list[str]] = None,
         path_prefix: Optional[str] = None,
+        principal: Optional[Principal] = None,
     ) -> None:
         super().__init__(app)
         self.guard = guard or Guardrail()
+        # Trusted identity for guarded routes, set by the application.
+        # Without it, payload agent_role is used and marked untrusted.
+        self.principal = principal
         self.paths = set(paths or [])
         self.path_prefix = path_prefix
 
@@ -85,8 +89,10 @@ class GuardrailMiddleware(BaseHTTPMiddleware):
         if not action.tool and not action.operation:
             return await call_next(request)
 
-        decision = self.guard.evaluate(action)
-        if not decision.allowed:
+        decision = self.guard.evaluate(action, principal=self.principal)
+        # Conditional approvals do not pass through as plain approvals:
+        # conditions must be satisfied through an explicit flow first.
+        if not decision.executable:
             return JSONResponse(
                 status_code=403,
                 content={
@@ -112,6 +118,7 @@ def guard_tool(
     operation: str,
     agent_role: str = "agent",
     target_param: Optional[str] = None,
+    principal: Optional[Principal] = None,
 ):
     """Decorator: vet a function's arguments as an action before it runs."""
 
@@ -129,8 +136,8 @@ def guard_tool(
                 parameters=params,
                 agent_role=agent_role,
             )
-            decision = guard.evaluate(action)
-            if not decision.allowed:
+            decision = guard.evaluate(action, principal=principal)
+            if not decision.executable:
                 raise GuardrailBlocked(decision)
             return fn(*args, **kwargs)
 
