@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "guardrail-middleware"
-version = "0.2.0"
+version = "0.3.0"
 description = "Runtime authorization middleware for AI agent tool calls: policy checks, injection/taint detectors, and a hash-chained audit log, before any action executes."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,9 @@ classifiers = [
     "Topic :: Security",
     "Topic :: Software Development :: Libraries",
 ]
+
+[project.scripts]
+guardrail = "guardrail_middleware.cli:main"
 
 [project.optional-dependencies]
 fastapi = ["starlette>=0.27", "fastapi>=0.100"]
