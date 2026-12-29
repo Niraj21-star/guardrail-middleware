@@ -37,6 +37,8 @@ from .models import (
     Verdict,
 )
 from .policy import Policy
+from .signing import KeyLike, resolve_signing_key
+from .state import StateStore
 
 _SEVERITY_WEIGHT = {"low": 5, "medium": 15, "high": 35, "critical": 60}
 
@@ -76,7 +78,21 @@ class Guardrail:
         audit_log: Optional[AuditLog] = None,
         *,
         fail_closed: bool = True,
+        signing_key: KeyLike = None,
+        state_path: Optional[Union[str, Any]] = None,
+        state_store: Optional[StateStore] = None,
     ) -> None:
+        """Create a guard.
+
+        ``signing_key``: HMAC secret for execution permits (and for the
+        audit log, if it has no key of its own). ``None`` reads
+        ``GUARDRAIL_SIGNING_KEY``; ``False`` forces unsigned mode, the
+        v0.3.0 behaviour. Key management is the caller's responsibility.
+
+        ``state_path`` / ``state_store``: optional SQLite-backed durable
+        state so issued permits and consumed nonces survive restarts.
+        Default is in-memory only, as before.
+        """
         if policy is None:
             policy = Policy()
         elif isinstance(policy, dict):
@@ -84,11 +100,22 @@ class Guardrail:
         self.policy = policy
         self.audit_log = audit_log
         self.fail_closed = fail_closed
-        # Execution-permit state (see plan.py). In-memory only: consumed
-        # nonces do not survive a process restart.
+        self._signing_key = resolve_signing_key(signing_key)
+        if audit_log is not None and self._signing_key is not None:
+            audit_log._set_signing_key(self._signing_key)
+        self._state_store = state_store
+        if self._state_store is None and state_path is not None:
+            self._state_store = StateStore(state_path)
+        # Execution-permit state (see plan.py). In-memory by default;
+        # mirrored to the state store when one is configured.
         self._permit_lock = threading.Lock()
         self._issued_permits: dict[str, Any] = {}
         self._consumed_nonces: set[str] = set()
+
+    @property
+    def signed(self) -> bool:
+        """True when permits are HMAC-signed (a key is configured)."""
+        return self._signing_key is not None
 
     # ------------------------------------------------------------------ API
 
@@ -177,12 +204,49 @@ class Guardrail:
         """
         if isinstance(action, dict):
             action = ActionRequest.from_dict(action)
-        with self._permit_lock:
-            record = self._issued_permits.get(getattr(permit, "nonce", ""))
-            if record is None:
+        nonce = getattr(permit, "nonce", "")
+        if not nonce:
+            return False
+        # A signed deployment rejects unsigned, forged, or mutated permits
+        # before anything else: the signature covers every permit field.
+        if self._signing_key is not None:
+            if not hasattr(permit, "signature_valid") or not permit.signature_valid(
+                self._signing_key
+            ):
                 return False
-            issued_permit, plan_decision = record
-            if permit.nonce in self._consumed_nonces:
+        with self._permit_lock:
+            record = self._issued_permits.get(nonce)
+            if record is not None:
+                issued_permit, plan_decision = record
+                executable = plan_decision.executable
+            elif self._state_store is not None:
+                # Permit issued before a restart: recover it from durable
+                # state. The executable flag is the snapshot taken when
+                # the permit was registered, so a plan whose conditions
+                # were unsatisfied then stays unexecutable (fail closed).
+                stored = self._state_store.get_issued_permit(nonce)
+                if stored is None:
+                    return False
+                from .plan import ExecutionPermit
+
+                permit_dict, executable = stored
+                try:
+                    issued_permit = ExecutionPermit(**permit_dict)
+                except TypeError:
+                    return False
+                if self._signing_key is not None and not issued_permit.signature_valid(
+                    self._signing_key
+                ):
+                    return False
+            else:
+                return False
+            # The presented permit must be the issued permit, field for
+            # field. Mutating any field (digest, expiry, nonce) fails.
+            if permit.to_dict() != issued_permit.to_dict():
+                return False
+            if nonce in self._consumed_nonces:
+                return False
+            if self._state_store is not None and self._state_store.is_consumed(nonce):
                 return False
             if time.time() > issued_permit.expires_at:
                 return False
@@ -190,17 +254,40 @@ class Guardrail:
                 return False
             if action.digest != issued_permit.action_digest:
                 return False
-            if not plan_decision.executable:
+            if not executable:
                 return False
-            self._consumed_nonces.add(permit.nonce)
+            if self._state_store is not None:
+                # Atomic in SQLite: exactly one caller consumes the nonce,
+                # including across processes sharing the state file.
+                if not self._state_store.consume_nonce(nonce):
+                    return False
+            self._consumed_nonces.add(nonce)
             return True
 
     # -------------------------------------------------------------- internals
+
+    def _refresh_permit_state(self, plan_decision: Any) -> None:
+        """Persist the plan's current executable flag for its permits.
+
+        Called by PlanExecutor before verification so conditions satisfied
+        after registration are reflected in durable state.
+        """
+        if self._state_store is None:
+            return
+        with self._permit_lock:
+            for permit in plan_decision.permits:
+                self._state_store.register_permit(
+                    permit, executable=plan_decision.executable
+                )
 
     def _register_permits(self, plan_decision: Any) -> None:
         with self._permit_lock:
             for permit in plan_decision.permits:
                 self._issued_permits[permit.nonce] = (permit, plan_decision)
+                if self._state_store is not None:
+                    self._state_store.register_permit(
+                        permit, executable=plan_decision.executable
+                    )
 
     @staticmethod
     def _decide(action: ActionRequest, findings: list[Finding]) -> Decision:

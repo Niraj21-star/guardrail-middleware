@@ -14,12 +14,17 @@ an approvable PlanDecision carries one-time per-step
 ``Guardrail.verify_permit(permit, action)`` returns True exactly once per
 permit, only for the approved action, only before expiry.
 
-Honest limits: consumed nonces are tracked in memory and do not survive a
-process restart, and no library can make permit consumption atomic with an
-external side effect (a payment API timing out after succeeding). Use
-idempotency keys downstream for that. Loops, branches, and parallel DAGs are
-not analysed in v0.2; plans are linear, and unsupported shapes fail closed
-rather than being pretended about.
+Honest limits: by default consumed nonces are tracked in memory and do
+not survive a process restart. Since v0.3.1, configuring
+``Guardrail(state_path=...)`` persists issued permits and consumed nonces
+in SQLite so replay protection survives restarts, and configuring a
+signing key (``signing_key=`` or ``GUARDRAIL_SIGNING_KEY``) HMAC-signs
+each permit so a forged or mutated permit is rejected. No library can
+make permit consumption atomic with an external side effect (a payment
+API timing out after succeeding); use idempotency keys downstream for
+that. Loops, branches, and parallel DAGs are not analysed; plans are
+linear, and unsupported shapes fail closed rather than being pretended
+about.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Optional, Union
 
@@ -38,6 +43,7 @@ from .detectors import (
     is_external_destination,
     is_privilege_operation,
 )
+from .signing import sign_payload, verify_payload_signature
 from .models import (
     ActionRequest,
     Condition,
@@ -61,9 +67,18 @@ class Plan:
     principal: Optional[Union[Principal, str]] = None
 
 
+_PERMIT_DOMAIN = "guardrail-execution-permit-v1"
+
+
 @dataclass(frozen=True)
 class ExecutionPermit:
-    """One-time permission to execute one exact approved step."""
+    """One-time permission to execute one exact approved step.
+
+    ``signature`` is an HMAC-SHA256 signature over the other fields,
+    present when the issuing Guardrail had a signing key configured.
+    Verification with a key configured rejects unsigned, forged, or
+    mutated permits.
+    """
 
     plan_digest: str
     action_digest: str
@@ -72,8 +87,9 @@ class ExecutionPermit:
     policy_fingerprint: str
     expires_at: float  # epoch seconds
     nonce: str = field(default_factory=lambda: uuid.uuid4().hex)
+    signature: Optional[str] = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def signing_payload(self) -> dict[str, Any]:
         return {
             "plan_digest": self.plan_digest,
             "action_digest": self.action_digest,
@@ -83,6 +99,19 @@ class ExecutionPermit:
             "expires_at": self.expires_at,
             "nonce": self.nonce,
         }
+
+    def signed(self, key: bytes) -> "ExecutionPermit":
+        return replace(
+            self, signature=sign_payload(key, _PERMIT_DOMAIN, self.signing_payload())
+        )
+
+    def signature_valid(self, key: bytes) -> bool:
+        return verify_payload_signature(
+            key, _PERMIT_DOMAIN, self.signing_payload(), self.signature
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.signing_payload(), "signature": self.signature}
 
 
 @dataclass
@@ -149,6 +178,9 @@ class PlanExecutor:
     def verify_permit(
         self, permit: ExecutionPermit, action: Union[ActionRequest, dict[str, Any]]
     ) -> bool:
+        refresh = getattr(self._guard, "_refresh_permit_state", None)
+        if refresh is not None:
+            refresh(self.plan_decision)
         return self._guard.verify_permit(permit, action)
 
 
@@ -441,7 +473,7 @@ def evaluate_plan(guard: Any, plan: Plan, principal: Optional[Principal] = None)
     if verdict in (Verdict.APPROVE, Verdict.APPROVE_WITH_CONDITIONS):
         ttl = float(policy.get("permit_ttl_seconds", default=300))
         expires_at = time.time() + ttl
-        decision.permits = [
+        permits = [
             ExecutionPermit(
                 plan_digest=plan_digest,
                 action_digest=action.digest,
@@ -452,6 +484,10 @@ def evaluate_plan(guard: Any, plan: Plan, principal: Optional[Principal] = None)
             )
             for idx, action in enumerate(actions)
         ]
+        signing_key = getattr(guard, "_signing_key", None)
+        if signing_key is not None:
+            permits = [permit.signed(signing_key) for permit in permits]
+        decision.permits = permits
         guard._register_permits(decision)
 
     return _audit_plan(guard, plan, decision)

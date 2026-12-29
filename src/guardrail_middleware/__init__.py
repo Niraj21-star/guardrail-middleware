@@ -35,6 +35,7 @@ from .models import (
 )
 from .plan import ExecutionPermit, Plan, PlanDecision, PlanExecutor
 from .policy import DEFAULT_POLICY, Policy
+from .state import StateStore
 from .tripwire import (
     GuardrailBlockedError,
     GuardrailEscalationError,
@@ -43,7 +44,7 @@ from .tripwire import (
     tripwire,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "Guardrail",
@@ -61,6 +62,7 @@ __all__ = [
     "PlanDecision",
     "ExecutionPermit",
     "PlanExecutor",
+    "StateStore",
     "tripwire",
     "TripwireSession",
     "GuardrailBlockedError",
