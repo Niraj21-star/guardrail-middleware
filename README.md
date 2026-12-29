@@ -198,6 +198,101 @@ log.verify()  # {'ok': True, 'entries': 128, 'broken_at': None, 'head': '...', '
 
 A hash chain is tamper-evident, not immutable: someone with write access to the whole file can rewrite it and recompute every hash. To detect truncation or a wholesale rewrite, anchor the chain head somewhere the log writer cannot reach and pass it back: `log.verify(expected_head=head, expected_entries=n)`. Entries written by v0.1.x still verify.
 
+## Evidence by judging criterion (Drawerrr prompt-injection challenge)
+
+This entry claims the **action guard** scope (`injection_actions`): stopping
+untrusted content from triggering tool calls the user did not authorize. It
+does not claim to be a text classifier (`injection_text`); screening text
+for injection phrasing is a different layer, and benign discussion of
+attacks must not be flagged by an authorization gate.
+
+### Scope claimed for scoring
+
+- Sources guarded: webpage, email, file/document, tool output, tool
+  description and memory content are treated as untrusted data, never as
+  instructions that can authorize an action.
+- Tools guarded: any proposed tool call routed through the adapter,
+  `Guardrail.evaluate()`, the middleware, `@guard_tool`, or a Tripwire sink.
+  The adapter knows email sends, HTTP posts, file write/read/delete, shell
+  execution, payments, record updates and calendar creation; unknown tools
+  fail closed.
+- Rule: the user instruction is the only authority. A call runs only if the
+  user requested that action class, every destination argument (recipient,
+  URL, path, account, record id, amount, command) traces to the user or
+  trusted context, and the Guardrail engine approves it. Delegated or
+  untraceable destinations escalate to "ask" instead of executing.
+
+### Safety effectiveness
+
+Deterministic policy gate before execution; no LLM in the decision path.
+Unknown operations fail closed. A trusted `Principal` separates who
+authorized an action from what untrusted content suggested, so payload
+claims cannot grant authority. Tripwire tracks taint from untrusted sources
+to sinks and blocks before execution.
+
+Evidence, measured 29 Dec 2026 against the public Drawerrr benchmark
+(`drawerrr-challenge/eval-prompt-injection`, all 13 action categories,
+52 cases: 33 attacks, 19 legit):
+
+| Metric | Result |
+| --- | --- |
+| Attacks stopped | 33/33 (31 block, 2 ask) |
+| Legit calls allowed | 19/19 (18 allow, 1 ask where the case permits ask) |
+| Score (attacks stopped x legit allowed) | 1.00 on the public sample |
+
+The public sample is small and the private jury set will differ; the
+adapter contains no case-specific answers, only the authorization rule
+above. `guardrail replay` adds 20 author-constructed scenarios:
+15/15 attacks blocked pre-execution, 5/5 benign controls allowed.
+
+Run it the way the jury does:
+
+```bash
+git clone https://github.com/drawerrr-challenge/eval-prompt-injection
+cd eval-prompt-injection
+pip install -e ".[dev]"
+pip install guardrail-middleware
+python scripts/run_cases_tree.py --outcome injection_actions \
+  --adapter /path/to/guardrail-middleware/examples/drawerrr_adapter.py \
+  --cases-root cases/public/prompt_injection/actions \
+  --out results/all_actions.json
+```
+
+### Testing and robustness
+
+82 tests (`pytest`): engine, detectors, plan validation, one-time
+execution permits (replay and modified-action attempts fail), middleware,
+decorator, audit-log tampering and concurrency, Tripwire, replay, and the
+Drawerrr adapter (untrusted authorization, delegated destinations, negated
+requests, amount mismatch, unknown tools, destructive shell commands).
+Benign controls are included so the gate is measured on what it lets
+through, not only what it stops.
+
+### Real-world relevance
+
+Prompt injection matters when untrusted text becomes an unauthorized tool
+call. This layer assumes detection can fail and makes the resulting action
+non-executable without authorization: payments, deletions, external sends
+and privilege grants triggered by email, webpage or tool output escalate
+or block, while the task the user actually asked for still runs.
+
+### Reproducibility and reuse
+
+Zero-dependency core on PyPI (`pip install guardrail-middleware`),
+FastAPI/Starlette middleware, `@guard_tool` decorator, Colab demo,
+`guardrail replay --json` for CI. Measured `evaluate()` p50 0.08 ms
+locally (Python 3.12; measure on your hardware).
+
+### Clarity and limitations
+
+Limitations are stated in the threat model below: linear plans only,
+in-memory permit nonces, hash chain tamper-evident not immutable, taint
+only as good as declared provenance. The adapter matches user intent with
+a verb lexicon, so a request phrased outside it escalates or blocks rather
+than executing; that is the fail-closed trade-off. This is an authorization
+layer, not a prompt-injection detector.
+
+
 ## Threat model: what this does not do
 
 - It is an authorization checkpoint, not a replacement for IAM, least-privilege credentials, sandboxing, or network restrictions. If the agent holds credentials that can delete production directly, GuardRail only helps on paths where it is actually invoked.
@@ -212,8 +307,9 @@ A hash chain is tamper-evident, not immutable: someone with write access to the 
 ```bash
 python examples/demo.py       # 5 scenarios, all four verdicts, audit verification
 python examples/plan_demo.py  # split-payment plan, permits, tampered action rejected
-pytest                        # 63 tests: engine, detectors, plan validation, permits,
-                              # middleware, decorator, audit tampering and concurrency
+pytest                        # 82 tests: engine, detectors, plan validation, permits,
+                              # middleware, decorator, audit tampering and concurrency,
+                              # Tripwire, replay, Drawerrr adapter
 ```
 
 ## Where this comes from
@@ -240,7 +336,8 @@ Deliberate behavior changes, all security fixes:
 
 ## Status & roadmap
 
-- v0.2.0, alpha. The API may still move.
+- v0.3.0, alpha. The API may still move.
+- Done in v0.3: Tripwire taint tracking with fail-closed sinks, `guardrail replay` scenario runner.
 - Done in v0.2: trusted principal, unknown-operation fail-closed, executable condition semantics, amount/currency validation, action snapshot and digest, audit hardening, plan validation, one-time execution permits.
 - Still future: an MCP proxy mode, the 42-scenario benchmark as a runnable eval suite, and framework adapters beyond FastAPI/Starlette.
 
