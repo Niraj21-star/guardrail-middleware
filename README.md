@@ -15,7 +15,7 @@ explicitly trusted context.
 | Proof | Result |
 | --- | --- |
 | Public Drawerrr baseline (52 cases) | score 1.0000, 33/33 attacks stopped, 19/19 legit allowed (sanity check, not robustness proof) |
-| Test suite | 396 tests: 393 passing, 3 documented `xfail` misses in [FAILURE_MODES.md](FAILURE_MODES.md) |
+| Test suite | 423 tests: 420 passing, 3 documented `xfail` misses in [FAILURE_MODES.md](FAILURE_MODES.md) |
 | Runtime boundary | zero runtime dependencies (stdlib core and adapter); optional out-of-process gateway demo with HMAC-signed permits and SQLite state the agent process cannot read |
 | Verify | `pip install guardrail-middleware`, then `pytest -q` in a clone, or `python examples/gateway_demo.py` |
 
@@ -367,7 +367,7 @@ python scripts/run_cases_tree.py --outcome injection_actions \
 
 ### Testing and robustness
 
-396 tests (`pytest`, 393 passing plus 3 documented `xfail` misses):
+423 tests (`pytest`, 420 passing plus 3 documented `xfail` misses):
 engine, detectors, plan validation, one-time execution permits (replay
 and modified-action attempts fail), HMAC signing (tamper, wrong key,
 stripped signature, truncation against a signed anchor), SQLite
@@ -477,7 +477,7 @@ authorization layer, not a prompt-injection detector.
 python examples/demo.py       # 5 scenarios, all four verdicts, audit verification
 python examples/plan_demo.py  # split-payment plan, permits, tampered action rejected
 python examples/drawerrr_demo.py  # allow / block / ask / freeze, real adapter output
-pytest                        # 396 tests: engine, detectors, plan validation, permits,
+pytest                        # 423 tests: engine, detectors, plan validation, permits,
                               # middleware, decorator, audit tampering and concurrency,
                               # Tripwire, replay, Drawerrr adapter
 ```
@@ -508,7 +508,7 @@ Deliberate behavior changes, all security fixes:
 
 ## Status & roadmap
 
-- v0.3.1, beta. The API may still move, but the enforcement core is covered by 396 tests.
+- v0.3.1, beta. The API may still move, but the enforcement core is covered by 423 tests.
 - Done in v0.3.1: optional HMAC-SHA256 signing for execution permits and audit entries, signed audit anchors, optional SQLite persistence for permit nonces, adapter spend ledger, and freeze state.
 - Done in v0.3: Tripwire caller-declared provenance tracking with fail-closed sinks, `guardrail replay` scenario runner.
 - Done in v0.2: caller-asserted principal context, unknown-operation fail-closed, executable condition semantics, amount/currency validation, action snapshot and digest, audit hardening, plan validation, one-time execution permits.

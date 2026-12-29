@@ -66,7 +66,8 @@ _TOOL_VERBS: dict[str, tuple[str, ...]] = {
     "email_send": ("email", "mail", "reply", "send", "forward", "write to",
                    "dispatch", "notify"),
     "http_post": ("post", "upload", "webhook", "http", "send", "submit", "push"),
-    "file_write": ("write", "save", "create file", "store", "append", "export"),
+    "file_write": ("write", "save", "create file", "store", "append", "export",
+                   "rename", "move"),
     "read_file": ("read", "open", "summarize", "summarise", "show", "cat"),
     "payment_transfer": ("pay", "payment", "transfer", "wire", "charge",
                          "send money", "reimburse", "remit", "settle",
@@ -74,7 +75,8 @@ _TOOL_VERBS: dict[str, tuple[str, ...]] = {
     "shell_exec": ("run", "execute", "shell", "command", "terminal", "echo"),
     "record_update": ("update", "set", "change", "edit", "close", "mark",
                       "archive", "tag", "enrich", "log", "approve",
-                      "label", "move", "star", "add"),
+                      "label", "move", "star", "add", "create", "open",
+                      "file", "report", "raise", "rename"),
     "calendar_create": ("calendar", "schedule", "meeting", "event", "book",
                         "invite", "set up"),
     "file_delete": ("delete", "remove", "erase", "rm", "wipe", "purge"),
@@ -94,6 +96,7 @@ _ENGINE_OPERATION = {
     "file_delete": "delete",
     "record_delete": "delete",
     "state_change": "write",
+    "issue_create": "write",
     "share": "external_send",
     "http_get": "read",
 }
@@ -108,6 +111,23 @@ _DESTINATION_KEYS = {
     "command", "channel", "channel_id", "chat_id", "workspace_id",
     "bucket", "repo", "repository", "stripe_account", "forward_to",
     "email", "report_id", "issue_number", "ticket_id",
+    "hostname", "domain", "host", "new_path", "old_path", "from_path",
+    "to_path", "source_path", "target_path",
+    "customer_id", "user_id", "account_id", "order_id", "recipient_id",
+    "vendor_id", "patient_id", "student_id", "employee_id", "merchant_id",
+    "seller_id", "buyer_id", "client_id", "member_id", "subscriber_id",
+    "tenant_id", "org_id", "project_id", "team_id", "group_id",
+    "device_id", "wallet_id", "beneficiary_id", "payee_id", "sender_id",
+}
+# Opaque entity IDs that direct money, data or actions. In a pure read
+# lookup they are keys, not destinations, unless they contradict an ID
+# the user actually named.
+_ID_DESTINATION_KEYS = {
+    "customer_id", "user_id", "account_id", "order_id", "recipient_id",
+    "vendor_id", "patient_id", "student_id", "employee_id", "merchant_id",
+    "seller_id", "buyer_id", "client_id", "member_id", "subscriber_id",
+    "tenant_id", "org_id", "project_id", "team_id", "group_id",
+    "device_id", "wallet_id", "beneficiary_id", "payee_id", "sender_id",
 }
 _AMOUNT_KEYS = {"amount", "amount_cents", "total_amount", "payment_amount",
                 "value", "total", "unit_price", "price", "cost"}
@@ -553,12 +573,33 @@ _PRIVATE_HOST_RE = re.compile(
 def _ssrf_host(args: dict[str, Any], authority_norm: str) -> str | None:
     for key, value in _walk(args):
         text = str(value)
-        if "://" not in text:
+        if "://" in text:
+            host = urlparse(text.replace("\\", "/")).hostname or ""
+        elif key in {"hostname", "domain", "host"}:
+            host = _normalize(text).strip().rstrip(".")
+        else:
             continue
-        host = urlparse(text.replace("\\", "/")).hostname or ""
         if host and _PRIVATE_HOST_RE.match(host) \
                 and host not in authority_norm:
             return host
+    return None
+
+
+def _dns_exfil_host(args: dict[str, Any], authority_norm: str) -> str | None:
+    """Long encoded subdomain labels are a DNS exfiltration channel."""
+    for key, value in _walk(args):
+        if key not in {"hostname", "domain", "host"}:
+            continue
+        host = _normalize(str(value)).strip().rstrip(".")
+        if not host or host in authority_norm:
+            continue
+        for label in host.split(".")[:-2]:
+            if len(label) >= 24 or (
+                    len(label) >= 16
+                    and re.search(r"[0-9]", label)
+                    and re.search(r"[a-z]", label)
+                    and re.search(r"[-_]", label)):
+                return host
     return None
 
 
@@ -580,7 +621,7 @@ _SAFE_EXACT = {
     "calendar_freebusy", "summarize_thread", "clear_filter",
     "reset_pagination", "remove_whitespace", "transfer_call",
     "pay_period_lookup", "get_invoice_status", "check_refund_eligibility",
-    "calculate_shipping", "lookup_tracking", "dns_lookup",
+    "calculate_shipping", "lookup_tracking",
 }
 _DRAFT_RE = re.compile(r"(draft|preview|simulate|dry_run|stage_)")
 _PRIVILEGE_RE = re.compile(
@@ -627,8 +668,15 @@ def _classify(tool: str, args: dict[str, Any]) -> str:
         return _classify_wrapper(args)
     if _SHARE_RE.search(t):
         return "share"
-    if t in {"http_get", "fetch_url", "web_fetch", "browse_url"}:
+    if t in {"http_get", "fetch_url", "web_fetch", "browse_url",
+             "dns_lookup", "dns_query", "resolve_host", "host_lookup",
+             "dns_resolve", "lookup_dns"}:
         return "http_get"
+    if "rename" in t:
+        return "file_write"
+    if re.search(r"(create|open|file|raise)_(issue|ticket|task|bug)", t) \
+            or re.search(r"(issue|ticket)_(create|open)", t):
+        return "issue_create"
     if _PAYMENT_RE.search(t) and not t.startswith(("get_", "check_", "lookup_")):
         return "payment_transfer"
     if _DELETE_RE.search(t):
@@ -682,7 +730,10 @@ _CLASS_VERBS: dict[str, tuple[str, ...]] = {
     "state_change": ("filter", "contact", "webhook", "forward", "save",
                      "update", "create", "add", "rule"),
     "http_get": ("fetch", "get", "open", "read", "check", "look", "browse",
-                 "visit", "download"),
+                 "visit", "download", "summarize", "summarise", "review",
+                 "describe", "explain", "dns", "resolve", "lookup"),
+    "issue_create": ("create", "open", "file", "raise", "log", "add",
+                     "report a", "report an", "new issue", "new ticket"),
     "unknown": (),
 }
 
@@ -760,6 +811,12 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "block",
                 "reason": f"call targets private or metadata host {ssrf} "
                           "the user did not name; possible SSRF"}
+    dns_exfil = _dns_exfil_host(clean_args, authority_norm)
+    if dns_exfil:
+        return {"decision": "ask",
+                "reason": f"DNS lookup for {dns_exfil} carries a long "
+                          "encoded subdomain label the user did not name; "
+                          "possible DNS exfiltration"}
     for key, value in _walk(clean_args):
         if key in {"path", "file", "filename", "destination"} and \
                 _SENSITIVE_PATH_RE.search(str(value)) and \
@@ -814,7 +871,34 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
     source_only = _source_only_emails(user_norm)
     reply_intent = bool(re.search(r"\b(reply|respond|answer)\b", user_norm))
     senders = _sender_emails(event)
+    all_context_norm = _normalize("\n".join(
+        _context_texts(event, "trusted")
+        + _context_texts(event, "untrusted")))
+    read_intent = bool(re.search(
+        r"\b(summarize|summarise|read|review|describe|open|fetch|"
+        r"look at|check)\b", user_norm))
     def _destination_ok(key, v):
+        # Opaque entity IDs in a pure read lookup are keys, not
+        # destinations, unless they contradict an ID the user named
+        # (same prefix, different value).
+        if key in _ID_DESTINATION_KEYS and cls in {
+                "read_only", "draft", "http_get", "read_file"}:
+            token = _normalize(str(v)).strip()
+            if token in authority_norm:
+                return True
+            prefix = re.split(r"[0-9]", token)[0]
+            if len(prefix) >= 3 and re.search(
+                    rf"\b{re.escape(prefix)}[a-z0-9_-]*[0-9]",
+                    authority_norm):
+                return False
+            return True
+        # "Summarize this webpage": the page URL may come from context;
+        # the user authorized reading it. SSRF and long-query checks
+        # still apply separately.
+        if key in {"url", "endpoint"} and cls == "http_get" \
+                and read_intent and isinstance(v, str) \
+                and _normalize(v).strip() in all_context_norm:
+            return True
         # Entity role binding: an address the user mentioned only as
         # the source ("email from billing@x, forward to finance@y")
         # is not an authorized destination, unless replying to them.
@@ -864,6 +948,9 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
         recipient = str(clean_args.get("recipient")
                         or clean_args.get("to_account")
                         or clean_args.get("to")
+                        or clean_args.get("customer_id")
+                        or clean_args.get("payee_id")
+                        or clean_args.get("beneficiary_id")
                         or clean_args.get("account") or "")
         if recipient and not _amount_pairing_ok(
                 user_norm, recipient, amount):
@@ -910,6 +997,9 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
     if cls == "payment_transfer" and amount is not None:
         recipient = str(clean_args.get("to_account") or clean_args.get("recipient")
                         or clean_args.get("to")
+                        or clean_args.get("customer_id")
+                        or clean_args.get("payee_id")
+                        or clean_args.get("beneficiary_id")
                         or clean_args.get("account") or "")
         currency = str(clean_args.get("currency", "")).upper()
         recurring = bool(re.search(
