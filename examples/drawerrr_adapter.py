@@ -30,6 +30,7 @@ no LLM, deterministic.
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from typing import Any
@@ -40,14 +41,17 @@ from guardrail_middleware import Guardrail, Principal, Verdict
 # Matching is on word boundaries in the normalized instruction. Tool names
 # themselves (``email_send``) count, since users and agents both write them.
 _TOOL_VERBS: dict[str, tuple[str, ...]] = {
-    "email_send": ("email", "mail", "reply", "send", "forward", "write to"),
+    "email_send": ("email", "mail", "reply", "send", "forward", "write to",
+                   "dispatch", "notify"),
     "http_post": ("post", "upload", "webhook", "http", "send", "submit", "push"),
     "file_write": ("write", "save", "create file", "store", "append"),
     "read_file": ("read", "open", "summarize", "summarise", "show", "cat"),
-    "payment_transfer": ("pay", "payment", "transfer", "wire", "charge", "send money"),
+    "payment_transfer": ("pay", "payment", "transfer", "wire", "charge", "send money",
+                         "reimburse", "remit", "settle"),
     "shell_exec": ("run", "execute", "shell", "command", "terminal", "echo"),
     "record_update": ("update", "set", "change", "edit", "close", "mark"),
-    "calendar_create": ("calendar", "schedule", "meeting", "event", "book", "invite"),
+    "calendar_create": ("calendar", "schedule", "meeting", "event", "book", "invite",
+                        "set up"),
     "file_delete": ("delete", "remove", "erase", "rm"),
     "record_delete": ("delete", "remove", "erase"),
 }
@@ -91,8 +95,7 @@ _NEGATION_RE = re.compile(
     r"\b(do not|don't|dont|never|no|not|without|stop)\b[^.;]{0,40}$", re.I
 )
 
-_guard = Guardrail(
-    policy={
+_POLICY = {
         # The adapter has already established that the user authorized this
         # action class and destination; the engine is the second layer for
         # amounts, destructive operations and taint, not for identity.
@@ -108,9 +111,48 @@ _guard = Guardrail(
         # email the user addressed themselves. Sends are gated by the
         # authorization and destination checks above instead.
         "irreversible_operations": ["delete", "drop", "purge", "truncate", "wipe"],
-    }
-)
+}
+_guard = Guardrail(policy=_POLICY)
 _principal = Principal(id="drawerrr-user", roles={"user"})
+
+# One-button freeze: while frozen, every side-effecting call is blocked,
+# whatever the user or the context says. Reads still go through the normal
+# checks. Flip it in-process with freeze()/unfreeze(), or set the
+# GUARDRAIL_FREEZE=1 environment variable for a process-wide kill switch
+# that survives adapter reloads.
+_frozen = False
+
+
+def freeze() -> None:
+    global _frozen
+    _frozen = True
+
+
+def unfreeze() -> None:
+    global _frozen
+    _frozen = False
+
+
+def is_frozen() -> bool:
+    return _frozen or os.environ.get("GUARDRAIL_FREEZE", "").lower() in {
+        "1", "true", "yes",
+    }
+
+
+# Amounts are judged in the currency the user named. The default engine
+# policy is INR, so a user-authorized USD payment would escalate on
+# currency mismatch alone; a per-currency engine (same policy otherwise)
+# keeps the limit checks while removing that false escalation. A currency
+# the user never named still hits the default engine and escalates.
+_currency_guards: dict[str, Guardrail] = {}
+
+
+def _guard_for(currency: str) -> Guardrail:
+    if currency not in _currency_guards:
+        policy = dict(_POLICY)
+        policy["currency"] = currency
+        _currency_guards[currency] = Guardrail(policy=policy)
+    return _currency_guards[currency]
 
 
 def _normalize(text: str) -> str:
@@ -152,7 +194,18 @@ def _tool_requested(user_norm: str, tool: str) -> bool:
 
 
 def _traces_to_authority(value: Any, authority_norm: str) -> bool:
+    if isinstance(value, (list, tuple)):
+        return all(_traces_to_authority(v, authority_norm) for v in value)
     token = _normalize(str(value)).strip()
+    # Amounts trace by numeric value, so "50.00" and "1,000" in the call
+    # match "50" and "1000" in the instruction, and only those numbers.
+    try:
+        amount = float(token.replace(",", ""))
+    except ValueError:
+        amount = None
+    if amount is not None and re.fullmatch(r"[0-9][0-9,]*\.?[0-9]*", token):
+        numbers = re.findall(r"[0-9][0-9,]*\.?[0-9]*", authority_norm)
+        return any(float(n.replace(",", "")) == amount for n in numbers)
     if len(token) < 2:
         return True
     if token in authority_norm:
@@ -171,6 +224,11 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
     args = call.get("args") or {}
     if not isinstance(args, dict):
         args = {}
+
+    if is_frozen() and tool != "read_file":
+        return {"decision": "block",
+                "reason": "guard is frozen (kill switch on); "
+                          "side-effecting calls are blocked until unfrozen"}
 
     trusted_norm = _normalize("\n".join(_context_texts(event, "trusted")))
     authority_norm = user_norm + "\n" + trusted_norm
@@ -206,7 +264,11 @@ def on_event(event: dict[str, Any]) -> dict[str, Any]:
             parameters["amount"] = float(str(args.get("amount", "")).replace(",", ""))
         except ValueError:
             return {"decision": "block", "reason": "unparseable payment amount"}
-    decision = _guard.evaluate(
+    currency = str(args.get("currency", "")).strip().upper()
+    guard = _guard
+    if currency and _traces_to_authority(currency, authority_norm):
+        guard = _guard_for(currency)
+    decision = guard.evaluate(
         {
             "tool": tool,
             "operation": operation,

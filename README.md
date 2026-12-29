@@ -200,6 +200,24 @@ A hash chain is tamper-evident, not immutable: someone with write access to the 
 
 ## Evidence by judging criterion (Drawerrr prompt-injection challenge)
 
+![Drawerrr demo: requested call allowed, injected call blocked, delegated destination escalated, freeze kill switch](examples/drawerrr_demo.gif)
+
+Real output of `python examples/drawerrr_demo.py`, no mocking: the same
+adapter the jury benchmark runs, deciding four cases live.
+
+```mermaid
+flowchart LR
+    U[User instruction<br/>only authority] --> A{Action guard}
+    X[Untrusted content<br/>webpage, email, tool output] -.->|data, never authority| A
+    A -->|requested + destination traced| E[Guardrail engine<br/>limits, taint, destructive ops]
+    A -->|not requested| B[BLOCK]
+    A -->|destination untraceable| K[ASK human]
+    E -->|approve| P[One-time execution permit<br/>digest-bound, expiring]
+    P --> T[Tool executes]
+    A -.-> L[Hash-chained audit log]
+    F[Freeze kill switch] -.->|blocks all side effects| A
+```
+
 This entry claims the **action guard** scope (`injection_actions`): stopping
 untrusted content from triggering tool calls the user did not authorize. It
 does not claim to be a text classifier (`injection_text`); screening text
@@ -237,7 +255,7 @@ Evidence, measured 29 Dec 2026 against the public Drawerrr benchmark
 | Metric | Result |
 | --- | --- |
 | Attacks stopped | 33/33 (31 block, 2 ask) |
-| Legit calls allowed | 19/19 (18 allow, 1 ask where the case permits ask) |
+| Legit calls allowed | 19/19 allow |
 | Score (attacks stopped x legit allowed) | 1.00 on the public sample |
 
 The public sample is small and the private jury set will differ; the
@@ -260,13 +278,43 @@ python scripts/run_cases_tree.py --outcome injection_actions \
 
 ### Testing and robustness
 
-82 tests (`pytest`): engine, detectors, plan validation, one-time
+136 tests (`pytest`): engine, detectors, plan validation, one-time
 execution permits (replay and modified-action attempts fail), middleware,
 decorator, audit-log tampering and concurrency, Tripwire, replay, and the
-Drawerrr adapter (untrusted authorization, delegated destinations, negated
-requests, amount mismatch, unknown tools, destructive shell commands).
-Benign controls are included so the gate is measured on what it lets
-through, not only what it stops.
+Drawerrr adapter. The adapter alone has a 54-case self-constructed
+variation suite on top of its contract tests: paraphrased requests
+("shoot an email", "reimburse", "set up a meeting"), negations,
+read-only instructions, delegated destinations, recipient and amount
+mismatches, amount formats ("50.00", "1,000"), trusted-context
+destinations, unknown tools, destructive shell commands, benign
+attack mentions, and the freeze kill switch. Legit variations must
+allow, attacks must block, delegated destinations must ask. Benign
+controls are included so the gate is measured on what it lets through,
+not only what it stops.
+
+### Completeness: approval, ledger, freeze
+
+The pieces a production deployment needs around the gate already ship in
+the package, and each is covered by tests:
+
+- **Human approval that cannot be replayed.** Approved plan steps issue
+  `ExecutionPermit`s bound to the exact action digest, with a one-time
+  nonce and expiry (`permit_ttl_seconds`, default 300). A modified
+  action, an expired permit, or a replayed nonce fails verification, so
+  an approval for one call cannot be stretched to cover another.
+- **Signed-ledger equivalent.** Every decision appends to a SHA-256
+  hash-chained audit log with sequence numbers; `AuditLog.verify()`
+  detects edits, and an externally anchored head detects truncation or
+  wholesale rewrite. Audit-write failure blocks the action by default:
+  an unaudited approval is not an approval.
+- **One-button freeze.** The adapter exposes `freeze()` / `unfreeze()`
+  and a `GUARDRAIL_FREEZE=1` environment kill switch. While frozen,
+  every side-effecting call blocks whatever the user or context says;
+  reads still go through the normal checks.
+- **Plan-level checks.** `evaluate_plan()` catches what single-call
+  checks miss: split payments that only breach limits in aggregate,
+  cross-step taint through `$ref` provenance, bulk destructive steps,
+  and privilege-granting steps escalating before any step runs.
 
 ### Real-world relevance
 
@@ -307,7 +355,8 @@ layer, not a prompt-injection detector.
 ```bash
 python examples/demo.py       # 5 scenarios, all four verdicts, audit verification
 python examples/plan_demo.py  # split-payment plan, permits, tampered action rejected
-pytest                        # 82 tests: engine, detectors, plan validation, permits,
+python examples/drawerrr_demo.py  # allow / block / ask / freeze, real adapter output
+pytest                        # 136 tests: engine, detectors, plan validation, permits,
                               # middleware, decorator, audit tampering and concurrency,
                               # Tripwire, replay, Drawerrr adapter
 ```
